@@ -1,6 +1,8 @@
 # 🌌 Navegación
 
 
+**🎯 Empieza aquí cada día**
+
 **🧭 Mapa de Navegación de la Bóveda**
 
 **📚 0. Guías de Inicio**

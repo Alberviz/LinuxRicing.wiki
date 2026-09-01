@@ -1,6 +1,6 @@
 ---
 tags: [rice, errores, referencia]
-actualizado: 2026-08-29
+actualizado: 2026-09-01
 ---
 
 # Base de Datos de Errores
@@ -195,9 +195,206 @@ Ambos agentes (Claude y Gemini) escriben aquí — añadir, no reescribir.
 - **Arreglo:**
   - Retirado del stack de Linux todo efecto que no sea un modo de firmware de una sola escritura: fuera `battery_meter` / "Letra a letra" / "Fila a fila" y todo el andamiaje de lienzo (`akko_canvas_chunks`, `AKKO_KEY_ROWS`, `apply_akko_meter`) en `rgb/battery-lighting` y `rgb/sync-rgb.py`, y de la UI (`AkkoCard.qml`, `BatteryLightingConfig.qml`).
   - Añadido el efecto de firmware `wave` / `wave_battery` (opcode `0x07` modo `0x04`); `stream` retirado de las teclas, `stream_battery` conservado en la tira.
-  - Añadido `_akko_rf_wake(fd)`: 2× keepalive `0xF7` antes de la escritura de color, solo sobre el dongle (`PID 0x4011`), en los cuatro scripts.
+  - ~~Añadido `_akko_rf_wake(fd)`: 2× keepalive `0xF7` antes de la escritura~~ — **revertido**. Alberto: minimizar al máximo las señales al teclado, nada periódico ni "para que no se duerma" (congela el teclado igual que el lienzo). Las escrituras de color en frío llegan sin wake; si alguna se pierde se busca otra vía. Ver entrada más abajo (la tira lateral y la batería baja).
   - `battery-lighting` reaplica los efectos de color de batería mientras carga cuando el nivel cruza un escalón de 10 % (1 paquete de firmware, sin congelar).
   - Flash de notificación limitado a 2 pulsos en el Akko por 2.4 GHz.
   - Documentado en `hardware/akko-5075b-plus/{PROTOCOL,README,BATTERY_LIGHTING_FRONTEND}.md`; tests en `rgb/tests/test_effects.py`.
 
+### La "píldora persistente" de agente rompía el cajón de notificaciones de Caelestia
+- **Síntoma:** al encoger la notificación de agente a un circulito de 48 px, el fondo oscuro (`PanelBg`) seguía ocupando ~360 px y los `ClippingRectangle` cortaban la burbuja y los números.
+- **Causa:** en Caelestia los paneles del cajón comparten un `BlobGroup` (metabola SDF), cada delegado va envuelto en `ClippingRectangle`, y `sidebar` está anclada a `notifications.bottom` — meter un elemento persistente y pequeño ahí choca con las cuatro cosas a la vez. Revertido en `e6569fc`.
+- **Arreglo:** rediseño completo (rama `feat/agent-notifications`). El estado persistente vive en el **pip del workspace** en la barra (halo estilo `OccupiedBg` + puntito de "sin ver"), el detalle en un popout de barra (`AgentsPopout.qml`), y el clic lo resuelve Caelestia de forma nativa. Nada nuevo se inyecta en el cajón de notificaciones, respetando el ciclo de vida efímero de los toasts. Spec: `docs/superpowers/specs/2026-08-29-agent-notifications-workspace-pip-design.md`.
 
+### La tira lateral del Akko "no funcionaba" — era ahorro de batería del firmware
+- **Síntoma:** durante el desarrollo del modelo unificado de efectos, la tira
+  lateral (SLED, opcode `0x08`) del teclado dejó de responder a mitad de sesión:
+  cualquier modo que se le mandara (sólido, respiración, flujo…) no hacía nada,
+  se quedaba apagada. Las **teclas** (`0x07`) seguían funcionando con normalidad.
+  Horas persiguiendo un byte mal en la construcción del paquete `0x08`.
+- **Causa:** **no había ningún byte mal.** El firmware del Akko 5075B **apaga la
+  tira lateral cuando la batería está baja y descargando**, para ahorrar — las
+  teclas se mantienen, la tira se corta. Al principio de la sesión (batería
+  ~49 %, 2.4 GHz) el barrido de modos de la tira funcionó perfecto; más tarde
+  (~35 %, descargando) la tira ya no encendía; al enchufar el cable a cargar
+  (27 %) volvió sola. Verificado mandando `08 01 04 04 08 00 00 ff` (azul sólido)
+  por `akko-poke` mientras cargaba → la tira se puso azul sin problema.
+- **Arreglo:** ninguno en código — es comportamiento del hardware. Lección: antes
+  de sospechar del protocolo de una zona LED secundaria, comprobar el **nivel de
+  batería y si está cargando**. Documentado en
+  `hardware/akko-5075b-plus/README.md` / `PROTOCOL.md`.
+- **De paso** (esto sí eran bugs del refactor, ya arreglados):
+  - `snake` es el modo de firmware **5** en la tira (`0x08`, flujo) pero el **7**
+    en las teclas (`0x07`). El mapa unificado usaba 7 para las dos → la tira
+    recibía un modo inexistente. Añadido override por zona.
+  - El slider de velocidad mapeaba velocidad 1 → `byte[2] = 0`, y `byte[2] = 0`
+    deja inertes la respiración y el sólido (el código viejo usaba siempre
+    `byte[2] = 0x04` para sólido, `0x02` para respiración). Ahora el `byte[2]`
+    por defecto depende de la animación y el slider solo lo mueve ±2, sin llegar
+    a 0 salvo en `snake`.
+  - La base MCHOSE: `byte[3]` del payload `0x2B` (velocidad) también se rompía
+    con el valor crudo del slider; los modos estáticos van a `byte[3] = 0`
+    (idéntico a lo que manda `rgb-notify-flash`, que sí funcionaba — esa fue la
+    pista que dio Alberto).
+
+### El widget mostraba "Cargando · 2.4GHz" con el teclado Akko conectado por cable
+- **Síntoma:** con el dongle 2.4 GHz y el cable USB enchufados a la vez y la
+  palanca del teclado en modo cable, el chip de estado del teclado en el widget
+  de periféricos ponía "Cargando · 2.4G" en lugar de "Cable USB". El sistema no
+  distinguía cuál de los dos transportes estaba activo.
+- **Causa:** cadena de tres eslabones en `rgb/mchose-battery` y `rgb/battery-lighting`:
+  1. La rama cableada de `get_akko_keyboard_battery()` (PID `0x4015`) devolvía el
+     estado `"Cargando"` **sin marcador de transporte** cuando `resp83[3] == 1`
+     (solo el caso "no carga" devolvía `"Conectado (USB)"`).
+  2. `write_battery_cache()` normaliza el `status` a `"Cargando"`/`"Descargando"`
+     y guarda el transporte solo en el campo aparte `akko_mode`. La ruta de caché
+     fresco de `fresh_cache_reading()` devolvía el `status` pelado e ignoraba
+     `akko_mode`.
+  3. `mchose-battery --json` deriva el `mode` buscando la subcadena `"usb"` en el
+     `status`. Sin ella → caía a `"2.4G Inalámbrico"`. Y el flag `charging` usaba
+     `"cargando (usb)" in status`, que también matchea `"des-cargando (usb)"`.
+- **Arreglo** (commit `17a133c`):
+  - La rama cableada marca siempre el transporte: `"Cargando (USB)"`,
+    `"Cargada (USB)"` (`resp83[3] == 2`, batería llena) o `"Conectado (USB)"`. El
+    fallback sin respuesta `0x83` ya no afirma `"Cargando"`.
+  - `fresh_cache_reading()` reinyecta el marcador `"(USB)"`/`"(Bluetooth)"` en el
+    `status` a partir del campo `{prefix}_mode` del caché.
+  - El `charging` del teclado en `--json` se calcula por la primera palabra del
+    `status`, no por subcadena.
+  - Gemelo `widgets/mchose-battery` sincronizado; ambos binarios desplegados y
+    `battery-lighting.service` reiniciado.
+
+### El teclado Akko en 2.4G cargando salía como "Cable USB" / "Descargando"
+- **Síntoma:** con la palanca en 2.4G y el cable USB al PC para cargar, el widget
+  mostraba mal el transporte y/o el estado de carga (unas veces "Cable USB",
+  otras "Descargando" estándolo cargando).
+- **Causa:**
+  1. La rama cableada devolvía siempre "(USB)" en cuanto el PID `0x4015` estaba
+     enumerado, sin comprobar que el nodo contestara a `0x83`.
+  2. El parche anterior de la rama 2.4G (`is_chg = wired_present and resp83[3]==1`)
+     forzaba `charging=False` si `0x4015` no estaba en el bus — y con la palanca
+     en 2.4G **`0x4015` no enumera** (verificado en Linux: `lsusb` solo muestra
+     `3151:4011`), así que mataba el caso legítimo de carga por 2.4G.
+  3. Al reintentar con detección por nivel, se vio que `resp83[2]` (nivel) por RF
+     **salta ±10 %** cuando el daemon y otra sonda leen el dongle a la vez: el
+     `0xFC` (`GET_CACHED_RESPONSE`) de un lector recoge el frame del otro.
+- **Arreglo** (commit pendiente):
+  - **Discriminador de transporte:** presencia del PID `0x4015` en el bus hidraw.
+    Enumerado → "Cable USB"; solo `0x4011` → "2.4G Inalámbrico". La enumeración de
+    `0x4015` sigue la posición física de la palanca. Si `0x4015` enumera pero no
+    contesta `0x83` y hay dongle, se trata como 2.4G.
+  - **Carga en 2.4G:** flag `resp83[3]` como señal primaria, validado por la
+    **tendencia de un EMA del nivel** sobre ~8-16 min (buffer `akko_ema_hist` en
+    caché). Si el flag dice "cargando" pero el EMA baja ≥4 puntos → flag pegado
+    tras desenchufar → `Descargando`. No depende de `0x4015`, así que cubre
+    también el cargador de pared. El nivel nunca se muestra crudo, solo el EMA.
+  - Retirado el parche `wired_present` y las claves `akko_chg_anchor`/`akko_chg_flag`.
+- **Limitaciones:** ~8-15 min de latencia para detectar el desenchufe con flag
+  pegado; si se desenchufa al ~100 % el nivel baja tan lento que puede seguir
+  diciendo "Cargando" un buen rato. Detalle en
+  `hardware/akko-5075b-plus/USB_FINDINGS_2.4G.md`.
+- **De paso:** el `mchose-battery.timer` de systemd llama a `mchose-battery
+  --notify`, flag que ya no existe → el servicio falla cada 60 s. Debería
+  retirarse (además, un segundo lector empeora el ruido del `0x83`).
+
+### La tira lateral del Akko se quedaba clavada en el wave de carga
+- **Síntoma:** con la palanca en 2.4G, el LED lateral (y a veces las teclas) se
+  quedaba fijo en el efecto `wave` de "cargando" un buen rato aunque ya no
+  estuviera cargando. El widget mostraba el estado bien; solo el RGB no cambiaba.
+- **Causa:** tres cosas sumadas:
+  1. **`tick()` escribía `battery_alerts.json` después de liberar zonas.** Al
+     dejar de cargar, `tick()` llamaba a `apply_zone(zk, None)` para volver la
+     zona a estático, pero eso delega en `sync-rgb.py`, que **se salta las zonas
+     que `battery_alerts.json` todavía reclame**. Como `write_alerts(new)` se
+     ejecutaba al final del `tick()`, sync-rgb veía el claim viejo (`charging`) y
+     abortaba sin resetear → el firmware seguía corriendo el wave solo.
+  2. **`resp83` por RF devuelve frames rancios:** el flag `resp83[3]` llegaba a
+     `1` en el daemon mientras una sonda lo leía `0`. El daemon se quedaba
+     "cargando" por frames viejos del búfer del dongle.
+  3. El daemon sondeaba cada 60 s en reposo → hasta 1 min de lag al enchufar.
+- **Arreglo** (commit pendiente):
+  1. `write_alerts(new)` **antes** del bucle de liberación de zonas en `tick()`.
+  2. `is_chg` en 2.4G exige las tres: flag actual `1`, ≥2 de las últimas 6
+     lecturas `1` (`akko_chg_hist`, contra frames rancios), y EMA no caído >6 bajo
+     un ancla que trepa con la carga (detecta fin de carga aunque el flag se
+     quede pegado, ~pocos minutos).
+  3. `poll.idle_seconds` 60 → 15 (daemon, `BatteryLightingConfig.qml`, config del
+     usuario). Enchufar reacciona en ≤15 s; desenchufar en ≤3 s (cadencia de
+     carga).
+- **Limitación:** si el flag se queda pegado en `1` tras desenchufar, el wave
+  tarda unos minutos en apagarse (hasta que el EMA baje ~6 bajo el pico).
+
+---
+
+## 2026-09-01
+
+### El widget mostraba "2.4GHz" y batería inventada con el Akko SOLO por cable
+- **Síntoma:** con la palanca en cable y **sin** dongle 2.4 GHz en el bus (solo
+  `3151:4015`), el widget de periféricos seguía mostrando el teclado como "2.4G
+  Inalámbrico" y un nivel de batería (p.ej. 54 %) que no venía de ningún sitio.
+  Las entradas del 2026-08-29 arreglaron el caso "cable + dongle a la vez" pero
+  no este.
+- **Causa:** dos fallos independientes.
+  1. **Caché rancia dada por fresca para siempre.** `fresh_cache_reading()` en
+     `rgb/mchose-battery` devolvía `akko_status`/`akko_battery` de
+     `~/.cache/mchose_battery.json` mientras el `mtime` estuviera a < 90 s — pero
+     el fichero tenía el `mtime` **en el futuro** (salto de reloj NTP hacia
+     atrás en esta máquina), así que la edad salía negativa y siempre pasaba el
+     test. Su `akko_mode` rancio (`"2.4G Inalámbrico"`, de una sesión anterior)
+     ganaba a la enumeración USB real. Y nadie mantenía la caché al día: el
+     `mchose-battery.timer` disparaba `mchose-battery --notify` (flag ya
+     inexistente → `mchose-battery.service` en fallo cada 60 s) y
+     `battery-lighting.service` estaba **deshabilitado y parado**.
+  2. **Batería 100 hardcodeada por cable.** El firmware del Akko no reporta
+     porcentaje por cable (`0x83` byte[bat] = `0x00`, ver USB_FINDINGS fase C).
+     El código lo tapaba con
+     `bat = resp[2] if 0<resp[2]<=100 else cache.get("akko_battery", 100)` →
+     `100` fijo, o el valor rancio de 2.4G.
+- **Arreglo** (rama `fix/akko-kb-transport-and-battery`):
+  - `get_akko_keyboard_battery()` (en `rgb/mchose-battery`, gemelo
+    `widgets/mchose-battery`, y la copia de `rgb/battery-lighting`) devuelve
+    `(nivel|None, status, mode, connected)`. **El modo sale siempre de
+    `akko_live_transport()`** — enumeración en vivo: `0x4015`→cable, si no
+    `0x4011`→2.4G, si no UPower→BT — nunca de la caché.
+  - **Cable USB → `nivel = None`.** El widget muestra solo `⚡ Cargando · Cable
+    USB`, sin porcentaje ni relleno líquido (`DeviceItem.batteryKnown`). El
+    estado de carga sí se lee (`0x83` byte[3], reintento 4×).
+  - `fresh_cache_reading()` descarta edad negativa y exige que el transporte
+    cacheado coincida con el vivo; solo se usa ya en la rama 2.4G.
+  - `install.sh` retira `mchose-battery.{timer,service}` legacy;
+    `battery-lighting.service` habilitado y arrancado como único escritor de la
+    caché. En la máquina: `systemctl --user` disable/rm + enable --now.
+- **Verificado:** `mchose-battery --json` y `battery-lighting --dump` → teclado
+  `mode: "Cable USB"`, `battery: null`, `charging: true`, aun con la caché
+  rancia (`akko_mode: "2.4G Inalámbrico"`) todavía en disco. Shell recargado sin
+  errores QML. Detalle en `hardware/akko-5075b-plus/USB_FINDINGS_2.4G.md`
+  (§"Solución aplicada (2026-09-01)").
+
+### El halo «en curso» de agentes parpadeaba sin ningún agente trabajando
+- **Síntoma:** el contorno neón blanco parpadeante (*running pulse*) del pip de un
+  workspace se quedaba encendido aunque no hubiera ningún agente procesando nada.
+- **Causa:** la función `claude` de `~/.config/fish/config.fish` lanza Claude Code
+  vía `agent-notify run --name "Claude Code" …`. `run_wrapped_command()` llamaba a
+  `start_agent()` al arrancar y a `finish_agent()` **solo al salir el proceso**. Como
+  Claude Code es un REPL interactivo que pasa horas ocioso esperando input, el agente
+  quedaba en `runningAgents` toda la sesión → halo parpadeando. Encima, al cerrar el
+  terminal, `finish_agent()` ya no resolvía la ventana → mandaba `complete` con
+  `address` vacío, y el filtro de `Agents.qml`
+  (`na === "" || _normAddr(a.address) !== na`) trataba el address vacío como
+  «no quitar nada» → la entrada fantasma no se limpiaba nunca (hasta reiniciar el
+  shell). Se veían 3–4 ficheros de estado huérfanos en `$XDG_RUNTIME_DIR/agent-notify/`.
+- **Arreglo** (rama `fix/akko-kb-transport-and-battery`):
+  - `rgb/agent-notify`: `run` detecta los procesos gestionados por hooks per-turno
+    (`_is_hook_managed`: basename `claude` o nombre con «claude») y **no** marca
+    `running` durante toda la vida del proceso — de eso se encargan los hooks
+    `UserPromptSubmit` (→ `start`) y `Stop` (→ `finish`). Al salir, `run` barre con
+    `ipc call agents clearRunning {address}` (address resuelto al arrancar, con el
+    terminal vivo). Para `make -j` / `agy` / builds se mantiene el ciclo vida =
+    tarea.
+  - `services/Agents.qml`: (a) `complete` con address vacío ya no es un no-op que
+    acumula fantasmas — limpia por nombre solo si hay una única sesión con ese
+    nombre; (b) nuevo `clearRunningByAddress()` + IPC `clearRunning`; (c) TTL
+    `runningTtlMs` (20 min): un pulso sin refrescar caduca solo (filtro en
+    `runningWsMap` + `Timer` de poda).
+- **Verificado:** simulado start/complete/clearRunning por IPC; con 2 sesiones Claude
+  un `complete` ambiguo no apaga el pulso de la otra; con 1, sí. Shell recargado sin
+  errores QML.
