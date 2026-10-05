@@ -398,3 +398,151 @@ Ambos agentes (Claude y Gemini) escriben aquí — añadir, no reescribir.
 - **Verificado:** simulado start/complete/clearRunning por IPC; con 2 sesiones Claude
   un `complete` ambiguo no apaga el pulso de la otra; con 1, sí. Shell recargado sin
   errores QML.
+
+### El shell de Quickshell «iba muy petado» (un core al 100 %)
+- **Síntoma:** Caelestia/Quickshell respondía lento; `qs -c caelestia` con un
+  hilo (el GUI) clavado al 97–99 % de CPU de forma sostenida, sin recuperarse.
+  Coincidió con una tarde de dos agentes montando el sistema solar del fondo y
+  el overlay de voz, con syncs frecuentes a `~/.config/quickshell/caelestia/`.
+- **Causa:** **Quickshell fuga en cada hot-reload.** Al cambiar cualquier
+  archivo de la config, Quickshell recarga el motor QML in-process pero **no
+  destruye los `FrameAnimation` ni los repaint de `Canvas` de la generación
+  anterior**. Cada reload deja otro bucle a ~60 fps corriendo sobre un árbol QML
+  muerto. Los disparadores son los `FrameAnimation { running: true }`
+  incondicionales: el de `DesktopCircularMedia` en `Background.qml` (repinta un
+  `Canvas` de 448 px aunque no suene música ni se vea el widget) y el de
+  `SolarSystem.qml`. Tras ~10 reloads acumulados → un core saturado que ya no
+  baja. El auto-reload de Quickshell es silencioso (`QS_NO_RELOAD_POPUP=1`), así
+  que la degradación pasa desapercibida.
+- **Pruebas** (CPU leída de `/proc/PID/stat`): restart limpio con la config
+  **completa** = 0 %. 10 reloads seguidos con los `FrameAnimation` activos =
+  98 % clavado. 10 reloads con el solar desactivado y gateado el
+  `FrameAnimation` del visualizador de música = se queda en 0 %.
+- **Remedio inmediato:** restart **completo**, nunca hot-reload:
+  `caelestia shell -k 2>/dev/null; sleep 1; caelestia shell -d`. Deja el shell a
+  0 % de CPU al instante.
+- **Arreglo de fondo** (pendiente, territorio del fondo/`Background.qml`):
+  gatear el `running:` de cada `FrameAnimation` a `visible && (música sonando ||
+  agentes activos)`, bajar a 30 fps, y a medio plazo mover el dibujado a
+  `ShaderEffect` / `Shape` GPU en vez de `Canvas.onPaint` con `shadowBlur` (un
+  gaussian por-píxel en el hilo GUI por cada glow). **Regla de trabajo:** tras
+  sincronizar UI a `~/.config`, hacer restart completo del shell; no encadenar
+  auto-reloads.
+
+---
+
+## 2026-09-02
+
+### Laura moría (SIGSEGV) nada más pulsar SUPER+A
+- **Síntoma:** tras migrar el portátil (RTX 4050), el daemon de Laura cargaba
+  bien (`[laura] listo`) pero al pulsar el atajo y empezar a escuchar el proceso
+  se caía con `code=dumped, status=11/SEGV`, systemd lo reiniciaba y vuelta a
+  empezar. En el log, el banner `[NVBLAS] ... CPU Blas library need to be
+  provided` justo antes de cada core dump.
+- **Causa:** el commit `93740b0` (migración de Whisper/Kokoro a CUDA) precargaba
+  **todos** los `.so` de `nvidia/*/lib/` con `ctypes.CDLL(..., RTLD_GLOBAL)`
+  para que faster-whisper encontrara cuDNN/cuBLAS. Ese glob arrastraba también
+  `libnvblas.so` (el interceptor de BLAS de NVIDIA). Cargado con RTLD_GLOBAL y
+  sin `nvblas.conf` ni una BLAS de CPU de respaldo configurada, secuestra la
+  resolución de símbolos BLAS de todo el proceso; la primera operación
+  matemática real (la LSTM de Silero VAD sobre el primer chunk del micro) entra
+  en `libnvblas` mal inicializada y segfaultea.
+- **Arreglo:** `assistant/laurad.py` — acotar el preload a **solo** `nvidia/cublas`
+  y `nvidia/cudnn` (en ese orden; cuDNN depende de cuBLAS), excluyendo
+  explícitamente `nvblas`, y hacerlo solo si `stt.device = "cuda"`. Commit
+  `2bef5f8`.
+- **Verificado:** SUPER+A → Whisper transcribe en la RTX 4050 → el LLM responde,
+  sin crash (`NRestarts` 0).
+
+### El ratón MCHOSE K7 Ultra no emparejaba por Bluetooth LE (abortaba tras GATT)
+- **Síntoma:** al conectar el ratón por BT LE, BlueZ marcaba `Connected: yes` y
+  resolvía todo el GATT, pero el ratón seguía parpadeando rápido, abortaba el
+  enlace a los 2-3 s y reaparecía con una dirección aleatoria nueva (dejando
+  "fantasmas" en la lista). `bluetoothctl pair` daba `AuthenticationFailed` o
+  `Too small pair device response`.
+- **Causa:** con `ControllerMode = dual` en `/etc/bluetooth/main.conf`, el
+  controlador Intel gestionaba el emparejamiento de forma que el firmware Telink
+  del ratón no podía completar SMP. En el journal de `bluetoothd` la firma exacta
+  era `hog-lib.c:*_read_cb() ... Request attribute has encountered an unlikely
+  error` = **ATT 0x0E** en *todas* las características del servicio HID (Protocol
+  Mode, Report, Report Reference, HID Info, PnP ID). El descubrimiento GATT va
+  bien porque no exige cifrado; al leer las características HID, que sí lo exigen,
+  el firmware debería responder ATT 0x05/0x0F (Insufficient Authentication/
+  Encryption) para que BlueZ dispare SMP — en su lugar devolvía 0x0E genérico,
+  que BlueZ no interpreta como "necesito seguridad", así que nunca escalaba a
+  pairing. El enlace quedaba sin cifrar y el ratón lo tiraba, regenerando su
+  dirección estática aleatoria (comportamiento del SDK Telink cuando no consigue
+  persistir el bond — por eso parecían RPA rotatorias, pero eran `AddressType=
+  static`). Ningún bond llegó a existir nunca (`long_term_keys` /
+  `identity_resolving_keys` vacíos en el kernel).
+- **Arreglo:** `ControllerMode = le` en `/etc/bluetooth/main.conf` (forzar LE
+  puro) + reiniciar `bluetooth`, limpiar los 2 fantasmas (`bluetoothctl remove`)
+  y vaciar la caché de scans. Con LE puro el SMP negocia limpio, se distribuyen
+  2 LTK (key size 16, ambas direcciones), se cifra el enlace y las
+  características HID ya se leen. Alternativa sin tocar BR/EDR globalmente:
+  `sudo btmgmt -i hci0 power off && sudo btmgmt -i hci0 bredr off && sudo btmgmt
+  -i hci0 power on`.
+- **Verificado:** ratón `Paired: yes` / `Bonded: yes` / `Connected: yes`; nodos
+  uhid creados (`MCHOSE K7 Ultra Mouse` event4/mouse1, `...Keyboard` event5);
+  los errores ATT 0x0E desaparecen del journal tras el cambio.
+- **De paso:** `AutoEnable` estaba en `[General]` de `main.conf` (obsoleto →
+  warning `Unknown key AutoEnable`); su sitio es `[Policy]`. El warning
+  `GAS PPCP: Invalid Connection Parameters values` que aparece al conectar es
+  inofensivo — la característica PPCP del ratón tiene valores fuera de spec y
+  BlueZ los ignora.
+
+### El shell de Quickshell arrancaba a ~100 % CPU (un núcleo clavado)
+- **Síntoma:** `qs -c caelestia` consumía ~100 % de un núcleo desde el arranque,
+  en fresco (no era una fuga de hot-reload acumulada). Hilo principal ~38 % +
+  `QSGRender` ~22 % + varios worker threads. El escritorio iba a tirones.
+- **Causa:** `DesktopCircularMedia.qml` (visualizador circular de now-playing en
+  el fondo, rama `refactor/background-modularize`) tenía un
+  `FrameAnimation { running: true }` **incondicional**: a 60 fps recalculaba 48
+  bandas y disparaba `requestPaint()` de un `Canvas` FBO de 448 px con decenas de
+  trazos — para siempre, sin música sonando y aunque el widget no se viera. Es
+  exactamente lo que prohíbe el `CLAUDE.md` («Prohibido `FrameAnimation {
+  running: true }` incondicional»).
+- **Arreglo:** atar `running` a actividad real —
+  `mediaRoot.visible && (Players.active?.isPlaying ?? false)`— y al parar dejar
+  las barras en reposo (`smoothedVals` a 0.02 + un `requestPaint` final).
+  Commit `d76b248` en `refactor/background-modularize`.
+- **Verificado:** CPU del shell **~100 % → ~5 %** en reposo, tanto sin la capa
+  del sistema solar como con ella activa. `INFO: Configuration Loaded` sin
+  errores.
+- **Lección:** cualquier `FrameAnimation`/`Timer` de repintado nuevo en el fondo
+  se revisa contra la regla de gateo del `CLAUDE.md` antes de commitear. Buscar
+  `running: true` a pelo en `modules/background/` es una comprobación barata.
+
+## 2026-09-28
+
+### Al cambiar de idioma con Alt+Shift salían dos notificaciones de "Keyboard layout changed"
+- **Síntoma:** cada pulsación de Alt+Shift para alternar el layout de teclado
+  disparaba dos toasts de Quickshell/Caelestia anunciando el cambio, en vez
+  de uno.
+- **Causa:** `hyprctl devices` muestra que el teclado interno de esta IdeaPad
+  se expone al sistema **dos veces**: el driver normal i8042
+  (`at-translated-set-2-keyboard`) y una segunda interfaz USB-HID duplicada
+  del controlador embebido (`ITE Tech. Inc. ITE Device(8176) Keyboard`,
+  vendor `048d`). Hyprland las trata como dos teclados independientes, cada
+  uno con su propio grupo de layout; la pulsación física de Alt+Shift llega a
+  ambas, así que cada una conmuta por separado y Hyprland emite un evento
+  `activelayout` por dispositivo. Confirmado con `hyprctl devices -j`: las dos
+  interfaces habían quedado con layouts distintos entre sí (habían acumulado
+  un número impar de conmutaciones independientes). El "teclado principal"
+  que expone Hyprland además salta al que acaba de emitir el evento, así que
+  `Hypr.qml` (`services/Hypr.qml`, `onKbLayoutFullChanged`) ve dos cambios de
+  verdad y saca dos toasts.
+- **Arreglo:** fijar la interfaz USB-HID duplicada a un único layout (sin
+  nada que alternar) con `hl.device({ name = "ite-tech.-inc.-ite-device(8176)-keyboard",
+  kb_layout = "us" })` en `configs/hypr/hyprland/input.lua`. El nombre exacto
+  del dispositivo sale de `hyprctl devices -j`. Aplicado también a
+  `~/.config/hypr/hyprland/input.lua` (la copia desplegada tenía además un
+  `kb_layout = "es,us"` ya divergido del repo, sin relación con este bug — no
+  tocado, pendiente de que Alberto decida cuál es el bueno).
+- **Verificado:** tras `hyprctl reload`, escuchando el socket de eventos de
+  Hyprland (`.socket2.sock`) mientras se conmuta el layout, solo se emite un
+  `activelayout` y la interfaz ITE Tech se queda fija en `English (US)`.
+- **Lección:** si un laptop expone el mismo teclado por dos rutas (i8042 +
+  una interfaz USB-HID del EC), cualquier config global de teclado (`kb_layout`,
+  `kb_options`) se aplica a ambas por separado. `hyprctl devices -j` con los
+  layouts desincronizados entre entradas de nombre parecido es la pista.
